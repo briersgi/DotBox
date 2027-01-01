@@ -1,6 +1,7 @@
 // Runs PCSX-ReARMed off the main thread. Discs stay as Blobs and are read in blocks on demand, never loaded whole.
 if (typeof PSX_WASM === 'undefined') importScripts('psx-engine.js', 'psx-wasm.js');
-let M, keys = 0, spare = [], sound = null, filled = 0, shot = null, fmt = 0, fps = 60, card = null, checked = 0, sticks = [0, 0, 0, 0], analog = false, combo = 0;
+let M, keys = 0, spare = [], sound = null, filled = 0, shot = null, fmt = 0, fps = 60, card = null, checked = 0, sticks = [0, 0, 0, 0], analog = false, combo = 0, tray = null, count = 1, first = 0, lid = 0;
+const call = (i, ...a) => (call.table ||= Object.values(M.asm).find(x => x instanceof WebAssembly.Table)).get(tray[i])(...a), slot = n => (n - first + count) % count; // the disc that starts in the drive is listed first
 const OPTIONS = { pcsx_rearmed_bios: 'HLE', pcsx_rearmed_region: 'auto', pcsx_rearmed_memcard1: 'libretro', pcsx_rearmed_memcard2: 'none', pcsx_rearmed_drc: 'disabled', pcsx_rearmed_vibration: 'disabled', pcsx_rearmed_analog_combo: 'l1+r1+select', pcsx_rearmed_frameskip_type: 'disabled', pcsx_rearmed_spu_interpolation: 'simple' };
 const strings = new Map();
 const cstr = s => { if (!strings.has(s)) { const n = M.lengthBytesUTF8(s) + 1, p = M._malloc(n); M.stringToUTF8(s, p, n); strings.set(s, p); } return strings.get(s); };
@@ -23,8 +24,8 @@ async function keep({ id, files }) {
   }
   return true;
 }
-function mount(name, src) { // src is a Blob, or an open file handle with its size
-  const FS = M.FS, node = FS.createFile('/', name, {}, true, false), size = src.size, BLOCK = 1 << 17, cache = new Map(), reader = new FileReaderSync();
+function mount(dir, name, src) { // src is a Blob, or an open file handle with its size
+  const FS = M.FS, node = FS.createFile(dir, name, {}, true, false), size = src.size, BLOCK = 1 << 17, cache = new Map(), reader = new FileReaderSync();
   const block = i => { let b = cache.get(i); if (b) { cache.delete(i); cache.set(i, b); return b; } if (src.handle) { b = new Uint8Array(Math.min(BLOCK, size - i * BLOCK)); src.handle.read(b, { at: i * BLOCK }); } else b = new Uint8Array(reader.readAsArrayBuffer(src.slice(i * BLOCK, (i + 1) * BLOCK))); cache.set(i, b); if (cache.size > 32) cache.delete(cache.keys().next().value); return b; };
   const ops = node.node_ops; node.node_ops = { ...ops, getattr: n => ({ ...ops.getattr(n), size }) };
   node.stream_ops = {
@@ -40,6 +41,7 @@ function env(cmd, p) {
     case 10: fmt = M.HEAP32[p >> 2]; return 1;
     case 15: { const v = OPTIONS[M.UTF8ToString(M.HEAPU32[p >> 2])]; M.HEAPU32[p + 4 >> 2] = v ? cstr(v) : 0; return v ? 1 : 0; }
     case 6: case 60: { const t = M.UTF8ToString(M.HEAPU32[p >> 2]), a = /^ANALOG (ON|OFF)/i.exec(t); if (a) analog = /on/i.test(a[1]); return 1; }
+    case 13: tray = M.HEAPU32.slice(p >> 2, (p >> 2) + 5); return 1;
     case 17: M.HEAPU8[p] = 0; return 1;
     case 32: fps = new DataView(M.HEAPU8.buffer).getFloat64(p + 24, true) || fps; return 1;
     case 37: case 16: case 11: case 35: return 1;
@@ -58,14 +60,20 @@ const cardNow = () => { const p = M._retro_get_memory_data(0), n = M._retro_get_
 const bytes = (b, f) => { const p = M._malloc(b.length); M.HEAPU8.set(b, p); try { return f(p, b.length); } finally { M._free(p); } };
 
 const heard = t => { if (/Auto-enabling dualshock analog/i.test(t)) analog = true; };
-async function open({ files, main, sav, disc }) {
+async function gather({ files, disc }) { // the open files of one disc
   if (disc) {
     let dir; try { dir = await folder(disc, false); files = await Promise.all(files.map(async f => { const handle = await grip(dir, f.name, false); return { name: f.name, blob: { handle, size: await handle.getSize() }, want: f.size }; })); } catch (e) { throw Error(e.name === 'NotFoundError' ? 'LOST' : 'This disc is in use in another Dotbox tab. Close that tab and try again.'); }
     if (files.some(f => f.blob.size !== f.want)) throw Error('LOST');
   }
+  return files;
+}
+async function open({ discs, sav, at = 0 }) {
+  count = discs.length; first = at < count ? at : 0; const sets = []; for (const d of discs) sets.push(await gather(d));
   const wasmBinary = Uint8Array.from(atob(PSX_WASM), c => c.charCodeAt(0));
   M = await create_pcsx_rearmed({ wasmBinary, print: heard, printErr: heard });
-  for (const f of files) mount(f.name, f.blob);
+  sets.forEach((files, i) => { M.FS.mkdir('/d' + i); for (const f of files) mount('/d' + i, f.name, f.blob); });
+  let main = 'd0/' + discs[0].main;
+  if (count > 1) { main = 'game.m3u'; M.FS.writeFile('/game.m3u', discs.map((_, i) => (i + first) % count).map(i => '/d' + i + '/' + discs[i].main + '\n').join('')); }
   M._retro_set_environment(M.addFunction(env, 'iii')); M._retro_set_video_refresh(M.addFunction(video, 'viiii'));
   M._retro_set_audio_sample(M.addFunction((l, r) => { if (filled + 2 <= sound.length) { sound[filled++] = l; sound[filled++] = r; } }, 'vii'));
   M._retro_set_audio_sample_batch(M.addFunction((p, n) => { const k = Math.min(n * 2, sound.length - filled); sound.set(M.HEAP16.subarray(p >> 1, (p >> 1) + k), filled); filled += k; return n; }, 'iii'));
@@ -80,7 +88,7 @@ async function open({ files, main, sav, disc }) {
 }
 function run(n) {
   const t = performance.now(); shot = null; filled = 0; sound = null; const old = spare.findIndex(b => b.byteLength === 65536); sound = new Int16Array(old < 0 ? 32768 : spare.splice(old, 1)[0]);
-  for (let i = 0; i < n; i++) { grab = i === n - 1; M._retro_run(); if (combo) combo--; }
+  for (let i = 0; i < n; i++) { grab = i === n - 1; M._retro_run(); if (combo) combo--; if (lid && !--lid) call(0, 0); }
   const audio = sound;
   let saved = null; const now = performance.now();
   if (now - checked > 2000) { checked = now; const c = cardNow(); if (c && (!card || c.some((v, i) => v !== card[i]))) card = saved = c; }
@@ -96,9 +104,10 @@ onmessage = async ({ data: m }) => {
     else if (m.open) r = await open(m.open);
     else if (m.save) { const n = M._retro_serialize_size(), p = M._malloc(n); try { if (!(M._retro_serialize(p, n) & 255)) throw Error('The game could not be saved right now.'); r = M.HEAPU8.slice(p, p + n); } finally { M._free(p); } }
     else if (m.load) { if (!(bytes(m.load, (p, n) => M._retro_unserialize(p, n)) & 255)) throw Error('That save state could not be loaded.'); }
+    else if (m.swap !== undefined) { if (!tray || count < 2) throw Error('This game has only one disc.'); call(0, 1); if (!(call(3, slot(m.swap)) & 255)) throw Error('That disc could not be read.'); lid = m.now ? 0 : 45; if (m.now) call(0, 0); }
     else if (m.analog) combo = 8;
     else if (m.peek) { const p = M._retro_get_memory_data(2) + m.peek[0]; r = [...M.HEAPU8.slice(p, p + m.peek[1])]; }
-    else if (m.probe) r = { pad: [...M.HEAPU8.slice(M._retro_get_memory_data(2) + 0x180010, M._retro_get_memory_data(2) + 0x180019)], count: M.HEAPU32[(M._retro_get_memory_data(2) + 0x180000) >> 2], ram: M._retro_get_memory_size(2) };
+    else if (m.probe) r = { images: tray && call(4), pad: [...M.HEAPU8.slice(M._retro_get_memory_data(2) + 0x180010, M._retro_get_memory_data(2) + 0x180019)], count: M.HEAPU32[(M._retro_get_memory_data(2) + 0x180000) >> 2], ram: M._retro_get_memory_size(2) };
     postMessage({ id: m.id, ok: r });
   } catch (e) { postMessage({ id: m.id, error: String(e?.message || e) }); }
 };

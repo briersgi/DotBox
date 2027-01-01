@@ -36,8 +36,9 @@ const Disc = (() => {
     pixels() { return this.pic; }
     toggleSticks() { return this.ask({ analog: 1 }); }
     dumpSav() { return this.card && this.card.slice(); }
-    async saveState() { return { psx: await this.ask({ save: 1 }) }; }
-    async loadState(s) { if (!s?.psx) throw Error('That save state is from another version.'); await this.ask({ load: s.psx }); this.count = 0; }
+    async saveState() { return { psx: await this.ask({ save: 1 }), disc: this.disc }; }
+    async swap(n, now) { await this.ask({ swap: n, now }); this.disc = n; }
+    async loadState(s) { if (!s?.psx) throw Error('That save state is from another version.'); if (s.disc !== undefined && s.disc !== this.disc) await this.swap(s.disc, 1); await this.ask({ load: s.psx }); this.count = 0; }
     close() { this.w.terminate(); if (worker === this.w) worker = null; }
   }
   // ---------- turning picked files into discs ----------
@@ -69,7 +70,11 @@ const Disc = (() => {
   }
   return {
     is: n => EXT.test(n), group,
-    async open(rom, sav, rate) { const w = await spawn(), p = new Player(w, rate); try { const o = await p.ask({ open: { files: rom.files, main: rom.main, sav, disc: rom.disc } }, 60000); p.fps = o.fps; p.src = o.rate; p.card = o.card; } catch (e) { p.close(); throw e; } return p; },
+    // a game's discs in order; older single-disc records have no list
+    list: rom => rom.discs || [{ no: 1, main: rom.main, disc: rom.disc, files: rom.files }],
+    // "Name (Disc 2)" -> the name without it, and 2
+    part(name) { const m = /[\s_-]*[([]?\s*\b(?:disc|disk|cd)[\s_-]*([1-9])(?:\s*of\s*\d)?\s*[)\]]?/i.exec(name); return m ? { base: (name.slice(0, m.index) + name.slice(m.index + m[0].length)).trim(), no: +m[1] } : { base: name, no: 0 }; },
+    async open(rom, sav, rate, at = 0) { const w = await spawn(), p = new Player(w, rate); try { const o = await p.ask({ open: { discs: this.list(rom), sav, at } }, 60000); p.disc = at; p.fps = o.fps; p.src = o.rate; p.card = o.card; } catch (e) { p.close(); throw e; } return p; },
     // copy a disc into the private file system; null means this browser cannot, and the caller stores it the old way
     async keep(id, main, files, tell) {
       if (!navigator.storage?.getDirectory) return null;

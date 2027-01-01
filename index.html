@@ -126,9 +126,10 @@ dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:4px 16px;font-size:1
 <dialog id="dlg" aria-label="Games and settings"><div class="in" id="main">
  <div class="bar"><h2>Games</h2><button id="close">Back to game</button></div>
  <button id="add" class="main">Add game files</button><input id="file" type="file" multiple hidden>
- <p>Use .gb, .gbc or .gba files you have the right to play, or a .zip holding one. For PS1, pick a .chd, or a .cue with its .bin files. Coming from RetroArch? Pick the matching .srm saves at the same time. Everything stays on this device and nothing is uploaded.</p>
+ <p>Use .gb, .gbc or .gba files you have the right to play, or a .zip holding one. For PS1, pick a .chd, or a .cue with its .bin files. If a game has several discs, pick them all. Coming from RetroArch? Pick the matching .srm saves at the same time. Everything stays on this device and nothing is uploaded.</p>
  <div id="list"></div>
  <h2>This game</h2>
+ <div id="swap" hidden><p style="margin-bottom:8px">Disc in the drive. Change it when the game asks.</p><div id="discs" class="row"></div></div>
  <button id="bTrade" class="main" hidden>Trade Pokémon</button>
  <div class="row"><button id="bReset">Restart game</button><button id="bExport" hidden>Back up save</button><button id="bImport">Restore save</button><button id="bAll" hidden>Back up all saves</button><input id="savfile" type="file" hidden></div>
  <p id="savnote"></p>
@@ -187,18 +188,19 @@ let warned=false,unkept=false,broken=false;
 const put=async g=>{const{rom,...meta}=g;try{
   if(rom&&!kept.has(g.id)){await tx('readwrite',s=>s.put(rom,g.id),'roms');kept.add(g.id)}
   await tx('readwrite',s=>s.put(meta));mem.delete(g.id)}
- catch(e){if(rom?.files&&!kept.has(g.id)){mem.set(g.id,g);unkept=true;return}mem.set(g.id,g);if(!warned){warned=true;toast('This browser is not keeping games or saves. Back up saves before you leave.',5000)}}};
+ catch(e){if((rom?.files||rom?.discs)&&!kept.has(g.id)){mem.set(g.id,g);unkept=true;return}mem.set(g.id,g);if(!warned){warned=true;toast('This browser is not keeping games or saves. Back up saves before you leave.',5000)}}};
 const all=async()=>{let a=[];try{a=await tx('readonly',s=>s.getAll())}catch{}for(const[k,v]of mem){const i=a.findIndex(g=>g.id===k);if(i<0)a.push(v);else a[i]=v}return a};
 const romOf=async g=>g.rom||(g.id==='demo'?DEMO:await tx('readonly',s=>s.get(g.id),'roms').catch(()=>null));
 const stored=async()=>{try{return new Set(await tx('readonly',s=>s.getAllKeys(),'roms'))}catch{return null}};
 const LOST='This browser no longer has that game file. Add it again and your saves will still be there.';
-const forget=async id=>{kept.delete(id);if(id.startsWith('psx-'))await Disc.drop(id);try{await tx('readwrite',s=>s.delete(id),'roms')}catch{}};
-const del=async id=>{mem.delete(id);kept.delete(id);if(id.startsWith('psx-')){if(cur?.id===id)Disc.stop();await Disc.drop(id)}try{await tx('readwrite',s=>s.delete(id));await tx('readwrite',s=>s.delete(id),'roms')}catch{}};
+const dropDiscs=async id=>{if(!id.startsWith('psx-'))return;const g=(await all()).find(g=>g.id===id);for(const d of new Set([id,...(g?.discs||[]).map(d=>d.id)]))await Disc.drop(d)};
+const forget=async id=>{kept.delete(id);await dropDiscs(id);try{await tx('readwrite',s=>s.delete(id),'roms')}catch{}};
+const del=async id=>{if(cur?.id===id)Disc.stop();await dropDiscs(id);mem.delete(id);kept.delete(id);try{await tx('readwrite',s=>s.delete(id));await tx('readwrite',s=>s.delete(id),'roms')}catch{}};
 
 // ---------- which machine a file is for, and which engine runs it ----------
 const GBA_SAVES=[512,8192,32768,65536,131072];
 function info(rom,name=''){
- if(rom.files)return{kind:'psx',battery:true,ram:131072};
+ if(rom.files||rom.discs)return{kind:'psx',battery:true,ram:131072};
  if(rom.length>=0xc0&&(rom[0xb2]===0x96||/\.gba$/i.test(name))){if(rom.length>1<<25)throw Error('That file is too large to be a Game Boy Advance game.');return{kind:'gba',battery:true,ram:0}}
  if(rom.length>=0x8000&&rom[0x143]&0x80)return{kind:'gbc',battery:[3,6,9,15,16,19,27,30].includes(rom[0x147]),ram:rom[0x147]===6?512:RAM_SIZES[rom[0x149]]||0};
  const g=new GB(rom);return{kind:'gb',battery:g.battery,ram:g.cram.length};
@@ -281,19 +283,19 @@ const idOf=rom=>{let h=0x811c9dc5;for(let i=0;i<rom.length;i++)h=Math.imul(h^rom
 async function boot(g,resume){
  note2('starting '+g.name);
  const rom=await romOf(g);if(!rom)throw Error(LOST);
- if(rom.files&&!rom.disc)for(const f of rom.files)try{if(!(await within(f.blob.slice(0,16).arrayBuffer(),8000)).byteLength)throw 0}catch{await forget(g.id);throw Error(LOST)}
+ if(rom.files||rom.discs)for(const f of Disc.list(rom).filter(d=>!d.disc).flatMap(d=>d.files))try{if(!(await within(f.blob.slice(0,16).arrayBuffer(),8000)).byteLength)throw 0}catch{await forget(g.id);throw Error(LOST)}
  const k=info(rom,g.kind==='gba'?'x.gba':'');
  // color games that already have a mono save state stay mono until they are restarted
  const eng=k.kind==='psx'?'psx':k.kind==='gb'?'mono':k.kind==='gbc'&&!g.eng&&(g.auto||g.state)?'mono':g.eng||'mgba',rate=ac?ac.sampleRate:48000;
  if(eng!=='psx')Disc.stop();
- let n;if(eng==='psx'){toast('Starting the PS1 engine',20000);try{n=await Disc.open(rom,g.sav,rate)}catch(e){if(e.message==='LOST'){await forget(g.id);throw Error(LOST)}throw e}finally{$('toast').hidden=true}}
+ let n;if(eng==='psx'){toast('Starting the PS1 engine',20000);try{n=await Disc.open(rom,g.sav,rate,g.disc||0)}catch(e){if(e.message==='LOST'){await forget(g.id);throw Error((g.discs?.length||1)>1?LOST.replace('Add it again','Add all of its discs again'):LOST)}throw e}finally{$('toast').hidden=true}}
  else if(eng==='mono')n=new GB(rom,g.sav,rate);
  else{if(!Advance.ready)toast('Getting the Color and Advance engine ready',8000);n=await Advance.open(rom,g.sav,rate,k);if($('toast').textContent.startsWith('Getting'))$('toast').hidden=true}
  n.kind=k.kind;if(resume&&g.auto)try{await n.loadState(g.auto)}catch{}
  gb=n;cur=g;broken=false;g.eng=eng;g.kind=k.kind;g.battery=k.battery;g.ram=k.kind==='psx'||k.kind==='gba'?0:k.ram;saved('');
  // a PS1 card with no files on it is the blank starting point; any other unsent save still needs backing up
  if(k.kind==='psx'&&!g.savAt){const c=n.dumpSav();g.hash=c&&!hasFiles(c)?hashOf(c):null}else if(!g.savAt)g.hash=null;
- opt.last=g.id;keepOpt();$('title').textContent=g.name;autoAt=saveAt=0;owed=0;next=0;last=0;
+ if(n.kind==='psx')g.disc=n.disc||0;opt.last=g.id;keepOpt();$('title').textContent=g.name;autoAt=saveAt=0;owed=0;next=0;last=0;
  shape(n.kind==='psx'?320:n.kind==='gba'?240:160,n.kind==='psx'?240:n.kind==='gba'?160:144);paint();
 }
 let opening=false;
@@ -321,8 +323,7 @@ async function addFiles(files){ // games and saves can come together; a save joi
  if(!files.length)return;if(cur&&!paused)await persist(true);
  const roms=[],saves=[],bad=[];
  const disc=await Disc.group([...files].filter(f=>Disc.is(f.name)));bad.push(...disc.bad);
- for(const f of files)if(!Disc.is(f.name))try{
-  if(/\.m3u$/i.test(f.name))throw Error('Multi-disc lists are not supported yet. Add one disc at a time.');
+ for(const f of files)if(!Disc.is(f.name)&&!/\.m3u$/i.test(f.name))try{
   if(f.size>1<<26)throw Error('Unpack '+f.name+' first: large zips cannot be read here.');
   if(/\.(7z|rar)$/i.test(f.name))throw Error('Unpack '+f.name+' first: only .zip can be read here.');
   if(/\.state\w*$/i.test(f.name))throw Error('RetroArch save states only work in RetroArch. Use the .srm file instead.');
@@ -334,12 +335,20 @@ async function addFiles(files){ // games and saves can come together; a save joi
   const k=info(x.data,x.name),id=idOf(x.data),old=(await all()).find(g=>g.id===id),file=nameOf(x.data,x.name);
   await put({...old,id,rom:x.data,kind:k.kind,name:old?.name||file,file,at:Date.now()});byName.set(plain(file),id);lastId=id;added++;
  }catch(e){bad.push(x.name+': '+e.message)}
- for(const d of disc.discs)try{
+ const sets=new Set(),before=added;
+ for(const d of disc.discs.sort((a,b)=>Disc.part(a.name).no-Disc.part(b.name).no))try{
   unkept=false;note2('adding '+d.name);
-  const old=lib.find(g=>g.id===d.id);if(!old){try{navigator.storage?.persist?.()}catch{}toast('Copying '+d.name+' into Dotbox. Large discs take a while.',600000)}
+  const{base,no}=Disc.part(d.name),now=await all();
+  // the game this disc belongs to: the one that already has it, or for a numbered disc, the one with the same title
+  const old=now.find(g=>g.id===d.id||g.discs?.some(x=>x.id===d.id))||(no?now.find(g=>g.kind==='psx'&&(g.discs?.[0]?.no||Disc.part(g.file||g.name).no)&&plain(Disc.part(g.file||g.name).base)===plain(base)):null),id=old?.id||d.id;
+  try{navigator.storage?.persist?.()}catch{}toast('Copying '+d.name+' into Dotbox. Large discs take a while.',600000);
   // adding a disc again always refreshes its stored copy
-  if(cur?.id===d.id){Disc.stop();broken=true}kept.delete(d.id);const disc=await Disc.keep(d.id,d.main,d.files,p=>toast('Copying '+d.name+': '+Math.round(p*100)+'%',60000));
-  await put({...old,id:d.id,rom:disc||{main:d.main,files:d.files},kind:'psx',name:old?.name||d.name,file:d.name,at:Date.now()});byName.set(plain(d.name),d.id);lastId=d.id;added++;if(unkept)bad.push('This browser would not store the disc, so it will only play until you close Dotbox. Check your free space, and that this is not a private tab.');
+  if(cur?.id===id){Disc.stop();broken=true}
+  const stored=await Disc.keep(d.id,d.main,d.files,p=>toast('Copying '+d.name+': '+Math.round(p*100)+'%',60000)),had=old?await romOf(old):null,mine={no:no||1,id:d.id,...(stored||{main:d.main,files:d.files})};
+  const list=[...(had?Disc.list(had).map(x=>({...x,id:x.id||x.disc||old.id,no:x.id?x.no:Disc.part(old.file||old.name).no||1})):[]).filter(x=>x.id!==d.id&&!(no&&x.no===no)),mine].sort((a,b)=>a.no-b.no);
+  kept.delete(id);const title=no?base:d.name;
+  await put({...old,id,rom:{main:mine.main,discs:list},discs:list.map(x=>({no:x.no,id:x.id})),disc:0,kind:'psx',name:old&&!Disc.part(old.name).no?old.name:title,file:no?base:d.name,at:Date.now()});
+  byName.set(plain(title),id);byName.set(plain(d.name),id);lastId=id;sets.add(id);added=before+sets.size;if(unkept)bad.push('This browser would not store the disc, so it will only play until you close Dotbox. Check your free space, and that this is not a private tab.');
  }catch(e){bad.push(d.name+': '+(e.message||'could not be added.'))}
  for(const x of saves)try{
   const file=nameOf(null,x.name),g=(await all()).find(g=>g.id===byName.get(plain(file)));if(!g)throw Error('no game with the same file name.');
@@ -355,14 +364,14 @@ async function drawList(){
  const a=(await all()).sort((x,y)=>(y.at||0)-(x.at||0)),have=await stored(),box=$('list');box.replaceChildren(...a.map(g=>{
   const d=document.createElement('div');d.className='g';const b=document.createElement('button');b.className='play';b.setAttribute('aria-current',g.id===cur?.id);
   const c=document.createElement('canvas');c.width=160;c.height=144;if(g.shot?.data){c.width=g.shot.w;c.height=g.shot.h;const m=new ImageData(g.shot.w,g.shot.h);m.data.set(g.shot.data);for(let i=3;i<m.data.length;i+=4)m.data[i]=255;c.getContext('2d').putImageData(m,0,0)}else if(g.shot){const m=new ImageData(160,144),q=new Uint32Array(m.data.buffer);g.shot.forEach((v,i)=>q[i]=lut[v]);c.getContext('2d').putImageData(m,0,0)}
-  const s=document.createElement('span');s.textContent=g.name;b.append(c,s);const gone=g.id!=='demo'&&!g.rom&&have&&!have.has(g.id);b.onclick=()=>{wake();if(gone){toast(LOST,6000);$('file').click()}else open(g.id,b)};if(gone){const t=document.createElement('small');t.textContent='Game file missing. Tap to add it again.';t.style.display='block';s.append(t)}d.append(b);
+  const s=document.createElement('span');s.textContent=g.name;b.append(c,s);const gone=g.id!=='demo'&&!g.rom&&have&&!have.has(g.id);b.onclick=()=>{wake();if(gone){toast(LOST,6000);$('file').click()}else open(g.id,b)};if(!gone&&g.discs?.length>1){const t=document.createElement('small');t.textContent=g.discs.length+' discs';t.style.display='block';s.append(t)}if(gone){const t=document.createElement('small');t.textContent='Game file missing. Tap to add it again.';t.style.display='block';s.append(t)}d.append(b);
   if(g.id!=='demo'){const x=document.createElement('button');x.textContent='Remove';let sure=0;x.onclick=async()=>{if(!sure){sure=1;x.textContent='Remove from this device?';return}await del(g.id);if(cur.id===g.id){cur=null;gb=null;await boot((await all()).find(g=>g.id==='demo'),true)}drawList();note()};d.append(x)}
   return d}));
 }
 const note=()=>{$('savnote').textContent=cur.battery?(cloudState==='on'?'In-game saves are backed up with this page in your Claude account, so they come back if this browser loses them, and on your other devices. Moments kept with the Save button stay in this browser.':'In-game saves live on this device only. Back them up to iCloud Drive now and then. To bring them back, use Add game files and pick the backup.'):'This game has no save memory of its own. Use Save and Load under the screen instead.';$('bImport').hidden=!cur.battery;$('bExport').hidden=!cur.battery||!downloads;$('look').hidden=!!gb.pixels};
 
 // ---------- menu ----------
-$('menu').onclick=async()=>{await hold(true);note();view(false);offerTrade();gather();delete $('tUndo').dataset.sure;$('dlg').showModal();$('dlg').scrollTop=0;drawList()};
+$('menu').onclick=async()=>{await hold(true);note();view(false);offerTrade();gather();drawDiscs();delete $('tUndo').dataset.sure;$('dlg').showModal();$('dlg').scrollTop=0;drawList()};
 $('close').onclick=()=>$('dlg').close();$('dlg').addEventListener('close',()=>{asking=null;wake();if(opening||nextUp)return;$('wait').hidden=true;$('wait').textContent='Tap to continue';hold(false)});
 $('dlg').addEventListener('click',e=>{if(e.target===$('dlg'))$('dlg').close()});
 $('add').onclick=()=>$('file').click();$('file').onchange=e=>{const f=[...e.target.files];e.target.value='';addFiles(f)};
@@ -386,11 +395,14 @@ $('bAll').onclick=()=>{if(!backupList.length)return toast('No game has saved any
 // gathered when the menu opens, so the tap can go straight to saving
 let backupList=[];const gather=async()=>{backupList=[];for(const g of await all()){const b=g.id===cur.id?gb.dumpSav():g.sav;if(g.battery&&b&&!blank(core(g,b))&&(g.kind!=='psx'||hasFiles(b)))backupList.push([safe(g.file||g.name)+ext(g),b])}$('bAll').hidden=!downloads||!backupList.length};
 
+// ---------- games on several discs ----------
+function drawDiscs(){const l=cur?.discs||[];$('swap').hidden=!gb.swap||l.length<2;$('discs').replaceChildren(...l.map((d,i)=>{const b=btn(gb.disc===i,'Disc '+d.no,'',async()=>{if(gb.disc===i)return $('dlg').close();try{await gb.swap(i);cur.disc=i;persist();$('dlg').close();toast('Disc '+d.no+' is in')}catch(e){toast(e.message,5000)}});if(gb.disc===i)b.style.cssText='background:var(--dark);color:var(--cream)';return b}))}
+
 // ---------- trading (Red, Blue and Yellow) ----------
 let td=null;
 const view=t=>{$('trade').hidden=!t;$('main').hidden=t;$('dlg').scrollTop=0};
 const btn=(on,title,sub,fn)=>{const b=document.createElement('button');b.setAttribute('aria-pressed',on);b.append(title);if(sub){const m=document.createElement('small');m.textContent=sub;b.append(m)}b.onclick=fn;return b};
-async function offerTrade(){const g=cur;$('bTrade').hidden=true;const rom=await romOf(g);if(g===cur&&rom&&!rom.files)$('bTrade').hidden=!Trade.version(rom)}
+async function offerTrade(){const g=cur;$('bTrade').hidden=true;const rom=await romOf(g);if(g===cur&&rom&&!rom.files&&!rom.discs)$('bTrade').hidden=!Trade.version(rom)}
 async function openTrade(){
  const ver=Trade.version(await romOf(cur)),sav=gb.dumpSav(),why=Trade.check(sav),others=[];
  for(const g of await all())if(g.id!==cur.id&&g.kind!=='gba'&&g.kind!=='psx'&&g.sav&&!Trade.check(g.sav)){const r=await romOf(g);if(r&&Trade.version(r))others.push(g)}
@@ -507,6 +519,7 @@ function padWatch(){
  if(!padSeen){padSeen=p.id;toast(padName(p)+' connected',3000)}
  const held=new Set();p.buttons.forEach((b,i)=>{if(b.pressed||b.value>.5)held.add(i)});const fresh=[...held].filter(i=>!padHeld.has(i));padHeld=held;
  if(open){if(asking){if(!held.size)askReady=true;else if(askReady&&fresh.length){rebind(asking,fresh[0]);asking=null}}padPanel(p);return}
+ if(opt.hide&&!touches.size&&Date.now()>showUntil)bare(true);
  if(!$('wait').hidden){if(fresh.length)$('wait').click();return}
  if(paused)return;
  const psx=gb.kind==='psx',ax=i=>{const v=p.axes[i]||0;return Math.abs(v)<.12?0:Math.max(-1,Math.min(1,v))};let m=0,ff=false;
@@ -516,7 +529,7 @@ function padWatch(){
  if(!(psx&&gb.analog)){if(ax(0)>.5)m|=RIGHT;if(ax(0)<-.5)m|=LEFT;if(ax(1)<-.5)m|=UP;if(ax(1)>.5)m|=DOWN}
  if(psx)gb.sticks=[0,1,2,3].map(i=>Math.round(ax(i)*32767));
  if(ff!==padFast){padFast=ff;holdFast=ff;next=0}
- if(m!==padBits){padBits=m;if(m&&opt.hide&&!touches.size)bare(true);apply()}
+ if(m!==padBits){padBits=m;apply()}
 }
 let padFast=false;
 function rebind(name,i){const map=opt.pad[setName()],all=bound(),mine=all.find(b=>b[0]===name)[2],other=all.find(b=>b[2]===i&&b[0]!==name);map[name]=i;if(other)map[other[0]]=mine;keepOpt();stateText=''}
@@ -526,12 +539,12 @@ function padPanel(p){
  const std=p.mapping==='standard',nm=i=>std?PSNAMES[i]||'Button '+(i+1):'Button '+(i+1),psx=gb.kind==='psx',rows=bound(),sig=JSON.stringify([rows,asking,opt.hide,psx&&gb.analog,p.id]);
  if(sig!==stateText){stateText=sig;$('cTip').textContent=asking?'Press the controller button you want for '+asking+'.':'Press buttons to test them. Tap one below to change it'+(psx?'.':' for Game Boy games.');
   $('cMap').replaceChildren(...rows.map(([n,,i])=>{const b=btn(false,n,asking===n?'Waiting':nm(i),()=>{asking=asking===n?null:n;askReady=false});b.removeAttribute('aria-pressed');b.dataset.i=i;if(asking===n)b.className='ask';return b}));
-  $('cHide').textContent='Hide on-screen buttons: '+(opt.hide?'on':'off');$('cSticks').hidden=!psx;$('cSticks').textContent='PS1 sticks: '+(gb.analog?'on':'off')}
+  $('cHide').textContent='Hide on-screen buttons while connected: '+(opt.hide?'on':'off');$('cSticks').hidden=!psx;$('cSticks').textContent='PS1 sticks: '+(gb.analog?'on':'off')}
  for(const b of $('cMap').children)b.classList.toggle('hit',!asking&&padHeld.has(+b.dataset.i))}
-$('cHide').onclick=()=>{opt.hide=!opt.hide;keepOpt();if(!opt.hide)bare(false)};
+$('cHide').onclick=()=>{opt.hide=!opt.hide;keepOpt();if(!opt.hide)bare(false);showUntil=0};
 $('cReset').onclick=()=>{opt.pad[setName()]={};asking=null;keepOpt()};
 $('cSticks').onclick=async()=>{const g=gb;await g.toggleSticks();$('dlg').close();setTimeout(()=>{if(gb===g)toast('PS1 sticks '+(g.analog?'on':'off'))},700)};
-addEventListener('pointerdown',()=>bare(false),true);
+let showUntil=0;addEventListener('pointerdown',e=>{if(!$('unit').classList.contains('bare')&&!padSeen)return;if(e.target.closest?.('#fExit,#fbar,#menu,dialog'))return;showUntil=Date.now()+4000;bare(false)},true);
 addEventListener('blur',releaseAll);
 document.addEventListener('visibilitychange',()=>{if(document.hidden)note2('');if($('dlg').open)return;if(document.hidden)hold(true);else $('wait').hidden=false});
 addEventListener('pagehide',()=>{note2('');if(!paused)persist(true)});
