@@ -1,0 +1,5 @@
+{
+  "name": "Dotbox", "short_name": "Dotbox", "description": "A handheld for your own Game Boy, Color, Advance and PS1 games.",
+  "id": "./", "start_url": "./", "scope": "./", "display": "standalone", "orientation": "any", "background_color": "#ee6352", "theme_color": "#ee6352",
+  "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }, { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }]
+}

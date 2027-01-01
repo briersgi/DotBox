@@ -1,0 +1,57 @@
+diff --git a/Makefile.libretro b/Makefile.libretro
+index 72e6ede..d1d15fb 100644
+--- a/Makefile.libretro
++++ b/Makefile.libretro
+@@ -640,9 +640,7 @@ else ifeq ($(platform), emscripten)
+    NO_MMAP = 1
+    # use emscripten's built-in zlib port instead of miniz, it has to be requested
+    # explicitly with -sUSE_ZLIB=1 (just like RetroArch's Makefile.emscripten does)
+-   USE_MINIZ = 0
+-   CFLAGS += -sUSE_ZLIB=1
+-   EXTRA_LDFLAGS += -sUSE_ZLIB=1
++   USE_MINIZ = 1
+    CFLAGS_OPT = -O2
+    CFLAGS += -DNO_DYLIB -DNO_SOCKET
+    CFLAGS += -msimd128 -ftree-vectorize
+diff --git a/libpcsxcore/psxbios.c b/libpcsxcore/psxbios.c
+index 788e8a2..356026d 100644
+--- a/libpcsxcore/psxbios.c
++++ b/libpcsxcore/psxbios.c
+@@ -3364,7 +3364,7 @@ static void card_vint_handler(void)
+ {
+ 	u32 handler, spec;
+ 	u8 port, status;
+-	int finish = 1;
++	int finish = 1, deliver_hlvl = 0;
+ 
+ 	if (card_io_delay) {
+ 		card_io_delay--;
+@@ -3403,7 +3403,7 @@ static void card_vint_handler(void)
+ 			spec = 0x2000;
+ 		else
+ 			spec = 4;
+-		DeliverEvent(0xf4000001, spec);
++		deliver_hlvl = 1;
+ 		break;
+ 	case CARD_HARDLER_WRITE:
+ 	case CARD_HARDLER_READ:
+@@ -3419,7 +3419,7 @@ static void card_vint_handler(void)
+ 		if (!hlvl_func || hlvl_func > 4)
+ 			log_unhandled("psxbios: unexpected hlvl_func %x\n", hlvl_func);
+ 		if (hlvl_func)
+-			DeliverEvent(0xf4000001, 4);
++			deliver_hlvl = 1;
+ 		break;
+ 	default:
+ 		log_unhandled("%s: unhandled handler %x\n", __func__, handler);
+@@ -3430,6 +3430,10 @@ static void card_vint_handler(void)
+ 		storeRam32(A_CARD_HLVL_SFN + port*4, 0);
+ 		storeRam8(A_CARD_STATUS1 + port, 1);
+ 	}
++	// Dotbox: free the card before telling the game, as its event callback may
++	// start the next transfer straight away and would otherwise be refused as busy
++	if (deliver_hlvl)
++		DeliverEvent(0xf4000001, spec);
+ 	DeliverEvent(0xf0000011, spec);
+ }
+ 
